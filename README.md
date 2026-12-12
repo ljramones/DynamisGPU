@@ -2,6 +2,10 @@
 
 Headless compute for native Metal and Vulkan, plus native Metal and Vulkan geometry upload services for Dynamis Engine. Requires JDK 25.
 
+## Release 2.1.0
+
+A safety release: pipelines whose group-shared memory doesn't fit the device fail at creation on every backend, and `KernelVariants` records every kernel substitution, including those Metal shader validation forces. macOS 15 is the Metal minimum. [Release notes](docs/releases/2.1.0.md)
+
 ## Release 2.0.0
 
 The general GPU runtime: compute API, native Metal and Vulkan providers, shader build and general kernels, on Vectrix 5.0.0. Compute only: the graphics connectors are not published in 2.0.0. The ML kernels moved to [DynamisMLKernels](https://github.com/ljramones/DynamisMLKernels). [Release notes](docs/releases/2.0.0.md)
