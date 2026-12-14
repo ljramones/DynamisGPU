@@ -146,12 +146,18 @@ jobs:
         if: inputs.gpu_tools_ref == ''
         run: scripts/ci-dynamis-texture.sh
       - name: Install lavapipe and the Vulkan loader
+        shell: bash
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools vulkan-validationlayers
-          ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1)
-          echo "VK_DRIVER_FILES=$ICD" >> "$GITHUB_ENV"
-          echo "VK_LOADER=$(ls /usr/lib/*-linux-gnu/libvulkan.so.1 | head -1)" >> "$GITHUB_ENV"
+          # A glob that matches nothing stays literal and fails the test: an empty or missing path is never exported.
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          loaders=(/usr/lib/*-linux-gnu/libvulkan.so.1)
+          if [[ ! -f "${icds[0]}" || ! -f "${loaders[0]}" ]]; then
+            echo "::error::lavapipe ICD (${icds[0]}) or Vulkan loader (${loaders[0]}) not found"; exit 1
+          fi
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+          echo "VK_LOADER=${loaders[0]}" >> "$GITHUB_ENV"
       - name: Show the Vulkan device
         run: vulkaninfo --summary | grep -E 'deviceName|apiVersion|driverName'
       - name: Run caller conformance on lavapipe
@@ -182,7 +188,9 @@ jobs:
       matrix:
         mode: [fidelity, validation]
     name: Apple GPU (Metal, MoltenVK) — ${{ matrix.mode }}
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    # An allowlist of events, so a caller's workflow_dispatch runs the hardware suites instead of skipping them (a skipped
+    # job reports success); a fork's pull request still never reaches the self-hosted machine.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, macOS, ARM64, metal]
     timeout-minutes: 30
     env:
@@ -350,16 +358,22 @@ jobs:
           SDK="$HOME/VulkanSDK/$VULKAN_SDK_VERSION/macOS"
           export VK_LAYER_PATH="$SDK/share/vulkan/explicit_layer.d"
           export VK_DRIVER_FILES="$SDK/share/vulkan/icd.d/MoltenVK_icd.json" MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES=1
+          # a filter that matches nothing passes Maven with 0 tests: the suite must report from this run, with tests executed
+          marker=$(mktemp "$RUNNER_TEMP/surefire-marker.XXXXXX")
           python3 scripts/validate-gpu-run.py python3 scripts/with-benchmark-lock.py -- mvn -B -pl dynamis-gpu-vulkan -am -Pvulkan-hardware -Ddynamisgpu.vk.loader="$SDK/lib/libvulkan.1.dylib" \
             -Dtest=VulkanComputeTest -Dsurefire.failIfNoSpecifiedTests=false test
+          python3 scripts/check-surefire-run.py "$marker" VulkanComputeTest
       - name: Cross-backend harness, native Metal against MoltenVK
         if: inputs.gpu_tools_ref == ''
         run: |
           SDK="$HOME/VulkanSDK/$VULKAN_SDK_VERSION/macOS"
           export VK_LAYER_PATH="$SDK/share/vulkan/explicit_layer.d"
           export VK_DRIVER_FILES="$SDK/share/vulkan/icd.d/MoltenVK_icd.json"
+          marker=$(mktemp "$RUNNER_TEMP/surefire-marker.XXXXXX")
           python3 scripts/validate-gpu-run.py python3 scripts/with-benchmark-lock.py -- mvn -B -pl dynamis-gpu-metal,dynamis-gpu-vulkan,dynamis-gpu-kernels -am -Pmetal-native,metal-hardware,vulkan-hardware \
             -Ddynamisgpu.vk.loader="$SDK/lib/libvulkan.1.dylib" -Dtest='CrossBackend*Test' -Dsurefire.failIfNoSpecifiedTests=false test
+          # the suites the pattern runs today, named: each reports from this run with tests executed
+          python3 scripts/check-surefire-run.py "$marker" CrossBackendTest CrossBackendPrimitivesTest
       - name: Upload test reports
         if: failure()
         uses: actions/upload-artifact@v4

@@ -46,13 +46,17 @@ def violations(source):
 def main():
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
     problems = []
+    scanned = 0
     for path in sorted(root.glob('**/src/main/java/**/*.java')):
         if 'target' not in path.relative_to(root).parts and not any(part.startswith('.') for part in path.relative_to(root).parts):
+            scanned += 1
             problems.extend(f'{path}:{line}: use a capability or registered profile for routing'
                             for line in violations(path.read_text()))
+    if not scanned:   # run from the wrong directory, or nothing to check: a failure, never a pass
+        sys.exit(f'no src/main/java sources under {root.resolve()}')
     if problems:
         sys.exit('\n'.join(problems))
-    print('Production adapter-name routing check passed')
+    print(f'Production adapter-name routing check passed ({scanned} sources)')
 
 
 if __name__ == '__main__':
