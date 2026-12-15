@@ -12,10 +12,12 @@ ml_name = re.compile(r'gguf|softmax|cross_?entropy|kv_?(?:cache|write|q8)|gemm|a
 comments = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
 kernel_sources = {'.slang', '.comp', '.metal', '.spv'}
 failures = []
+scanned = 0
 for module in root.glob('dynamis-gpu-*'):
     for path in (module / 'src/main').rglob('*'):
         if not path.is_file():
             continue
+        scanned += 1
         if path.suffix in kernel_sources or path.suffix == '.java':
             # Graphics sampler APIs, pipeline option names and documentation are unrelated to ML.
             if ml_name.search(path.stem) or path.name in {'Sampler.java', 'Norms.java', 'Embedding.java'}:
@@ -27,6 +29,8 @@ for module in root.glob('dynamis-gpu-*'):
         if path.name == 'kernels.list':
             if any(ml_name.search(line.partition('#')[0]) for line in path.read_text().splitlines()):
                 failures.append(path.relative_to(root))
+if not scanned:   # nothing scanned is a failure, never a PASS
+    sys.exit(f'no dynamis-gpu-*/src/main source under {root}')
 if failures:
     sys.exit('ML kernel ownership belongs to NNJava:\n' + '\n'.join(map(str, failures)))
-print('PASS: DynamisGPU kernel ownership')
+print(f'PASS: DynamisGPU kernel ownership ({scanned} sources)')

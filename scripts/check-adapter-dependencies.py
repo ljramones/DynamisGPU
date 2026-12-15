@@ -7,7 +7,10 @@ import xml.etree.ElementTree as ET
 
 root = Path(__file__).resolve().parents[1]
 violations = []
-for pom in sorted(root.glob("dynamis-gpu-*/pom.xml")):
+poms = sorted(root.glob("dynamis-gpu-*/pom.xml"))
+if not poms:   # nothing checked is a failure, never a PASS
+    violations.append(f"no dynamis-gpu-*/pom.xml under {root}")
+for pom in poms:
     module = pom.parent.name
     descriptor = pom.parent / "src/main/java/module-info.java"
     dependencies = []
@@ -31,4 +34,4 @@ for pom in sorted(root.glob("dynamis-gpu-*/pom.xml")):
             violations.append(f"{file.relative_to(root)}: forbidden dependency {name}")
 if violations:
     sys.exit("\n".join(violations))
-print("PASS: DynamisGPU adapter dependencies")
+print(f"PASS: DynamisGPU adapter dependencies ({len(poms)} modules)")
