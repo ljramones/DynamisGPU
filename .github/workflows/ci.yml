@@ -80,7 +80,9 @@ jobs:
         mode: [fidelity, validation]
     name: Vulkan conformance (lavapipe) — ${{ matrix.mode }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Both modes get 45 minutes: on a slow hosted runner the validation suite (about 16-20 minutes on a normal one) was
+    # once cancelled at the old 30-minute limit with every test passing so far, and a caller's fidelity run took 29m38s.
+    timeout-minutes: 45
     env:
       VK_INSTANCE_LAYERS: ${{ matrix.mode == 'validation' && 'VK_LAYER_KHRONOS_validation' || '' }}
     steps:
