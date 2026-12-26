@@ -1,322 +1,438 @@
-# General compute kernels
+# Throughput primitives
 
-The `dynamis-gpu-kernels` module provides elementwise arithmetic, reductions, scans, gather, scatter and type conversion for Metal and Vulkan. NNJava maintains the neural-network primitives and their hardware benchmarks. [NNJava primitive reference](https://github.com/ljramones/NNJava/blob/main/docs/primitives.md)
+`dynamis-gpu-primitives` (module `org.dynamisengine.gpu.primitives`) holds throughput kernels on the compute API,
+written in Slang and built with `dynamis-gpu-shaders`. Their contract is an accuracy bound, not bit-exactness. The
+exact GPU twins of Vectrix's kernels are vectrix-gpu.
 
-### `Logic` and `Cast`
+| Primitive | Does | Since |
+|---|---|---|
+| `GemmF16` | the GEMM family: FP16, BF16 or FP32 inputs, transposed A or B, batches, fused epilogues, skinny decode, small and grouped multiplies; FP32 or FP16 output | 1.2.0 (forms 1.4.0, family 1.8.0) |
+| `Softmax` | row-wise softmax of FP32 scores, causal mask, FP32 or FP16 output | 1.4.0 |
+| `AttentionF16` | scaled dot-product attention for every head: `softmax(scale Q K^T + mask) V` | 1.4.0 |
+| `Elementwise` | unary and binary maps over strided FP32 views, with broadcasting | 1.7.0 |
+| `Reduce` | fixed-order sum, max, min and argmax along the last dimension | 1.7.0 |
+| `Scan` | fixed-order inclusive sum, max and min scans along the last dimension | 1.7.0 |
+| `NanCheck` | reports NaNs and infinities through a `KernelErrors` buffer; tripwires | 1.7.0 |
+| `QuantizedMatrix`, `Quantize` | block-quantized weights (Q8, Q4, Q4M; the K formats Q4K, Q5K, Q6K): CPU and GPU encoders and decoders, bit for bit | 1.9.0 (K formats 1.9.1) |
+| `GgufBlocks` | llama.cpp's GGML blocks (Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K) to and from `QuantizedMatrix`, without loss | 1.9.1 |
+| `QuantizedGemm` | matrix multiply with quantized weights, dequantized in the kernel, for decode and prefill | 1.9.0 |
 
-Both work on the bits in integer arithmetic, so every result is bit for bit its Java reference on every device,
-subnormals included (devices flush subnormals in float arithmetic, not in integer).
-- **Masks:** uint32 words, 1 or 0; an input mask is true when nonzero. A BOOL tensor on the GPU is a word per element.
-- **`Logic`:**
-  - `compare` (EQUAL, NOT_EQUAL, LESS, LESS_EQUAL, GREATER, GREATER_EQUAL) on FP32 or INT32 words gives a mask. FP32
-    follows Java: NaN is unequal to everything, -0 equals +0.
-  - `logical` (AND, OR, XOR) and `not` combine masks; `classify` gives IS_FINITE, IS_NAN or IS_INF masks of FP32.
-  - `integer` does int32 ADD, SUB, MUL, MIN and MAX, wrapping as Java's int.
-  - `select(mask, a, b)` picks 32-bit words of any type, so a NaN in the unselected input never reaches the output.
-  - Inputs broadcast as `Elementwise`'s do.
-- **`Cast`:** FP32, FP16, BF16, INT32 and BOOL, every pair.
-  - FP32 to FP16 and BF16 round to nearest even; FP16 and BF16 widen exactly; FP32 to INT32 is Java's `(int)`
-    (toward zero, saturating, NaN to 0); INT32 to FP32 rounds to nearest even.
-  - Other pairs go through FP32 (one rounding between FP16 and BF16; INT32 to FP16 rounds twice, as
-    `Float.floatToFloat16((float) i)`).
-  - 16-bit elements are two to a word, little-endian. A 16-bit output must be contiguous; it is written a word per
-    thread, keeping a half outside the view.
+Every primitive since 1.7.0 publishes its accuracy contract as data (`contract(...)`, a kit `AccuracyContract`):
+- **What it says:** the input types, the accumulation type, the output rounding, the order class and the bound.
+  - **Order class:** `FIXED` gives the same bits on every device; `DEVICE` means the result is bounded.
+  - **Bound:** exact against a named CPU reference, within ULPs, or a formula.
+- **Measured:** the tests check each primitive against its contract on native Metal, MoltenVK and lavapipe.
 
-### `Reduce` along any axis
+Output types are `Precision.FP32` and `Precision.FP16`. FP16 output is the FP32 result rounded once to the nearest
+half.
 
-- **`axis` and `argmaxAxis`:** reduce along any dimension by moving it last in the view (no copy), with the same fixed
-  tree as `rows`, so the result is bit for bit `Reduce.reference` on that view.
-- **`MEAN`:** that sum divided by the row length (within 2.5 ULP of the correctly rounded quotient on Vulkan,
-  correctly rounded on Metal). `Scan` refuses it.
-- **`maxBackward`:** routes each row's gradient to the index `argmaxAxis` chose (the first largest, the first NaN)
-  and writes +0 elsewhere.
+## `GemmF16`: the GEMM family
 
-### `Gather`
-
-- **`gather`:** `y[.., j, ..] = x[.., indices[j], ..]` along any dimension, 32-bit elements copied exactly, indices
-  (uint32) on the GPU.
-- **`scatterAdd`:** its gradient: `dx[.., k, ..] (+)= sum of dy[.., j, ..] over indices[j] == k`, the rows of a
-  repeated index added in increasing j.
-  - **How:** integer-atomic counts of each index (exact in any order), then one group per row k that walks the
-    indices in chunks of 256, lists its matches with a fixed scan, and adds them in order. It stops once it has seen
-    all of k's matches; a k no index names only writes zeros.
-  - **Result:** bit for bit `Gather.referenceScatterAdd` on every device. The embedding's backward pass is
-    `scatterAdd` along the table's rows.
-- **Errors:** an index out of range fails the submission with `KERNEL_ERROR`.
-
-## GPU noise (`dynamis-gpu-noise`)
-
-`GpuNoise` (module `org.dynamisengine.gpu.noise`) fills grids of FastNoiseLite noise on the GPU. It runs FastNoiseLite
-Nouveau's Slang port of the `FastNoiseLite` facade, and supports every 2D and 3D mode of the facade:
-- **Noise:** OpenSimplex2, OpenSimplex2S, Perlin, Value, ValueCubic and Cellular (four distance functions, seven
-  return types, jitter).
-- **Fractals:** FBm, Ridged, PingPong, Billow and HybridMulti, with weighted strength.
-- **3D rotations.**
-- **Domain warp:** single, progressive and independent warps, for every warp type.
-
-It is the only module that depends on `com.cognitivedynamics:fastnoiselitenouveau` (1.3.0). The library's own docs describe the shader: `docs/SHADERS.md` in fastnoiselitenouveau.
+`C = epilogue(alpha * op(A) * op(B) + beta * C)`:
+- **Layout:**
+  - A is `m x k`, or `k x m` when transposed; B is `k x n`, or `n x k` when transposed.
+  - A and B are FP16, BF16 or FP32 (`GemmF16.Input`, 1.8.0); C is `m x n`, in FP32 or FP16 (`Precision`).
+  - All are row-major with leading dimensions in elements (`GemmF16.Shape`).
+- **Use:**
+  - **Linear layers:** with transposed B it computes `x W^T`, with the weights as stored, and a fused bias,
+    activation, gate or residual.
+  - **Decode:** for `m` up to 16 the skinny kernel streams the weights at close to memory bandwidth.
+  - **Attention:** with a batch, it runs the per-head products in one dispatch.
+  - **Backward pass:** with transposed A it computes the weight gradient `dY^T X`.
+  - **Mixture of experts:** the grouped form runs every expert's multiply in one dispatch.
+  - **Small networks:** batches of 16 x 16 or 32 x 32 multiplies, such as game-AI layers, run on the small kernel.
 
 ```java
-FastNoiseLite noise = new FastNoiseLite(1337);
-noise.SetFractalType(FastNoiseLite.FractalType.FBm);
-try (GpuDevice device = new MetalProvider().adapters().getFirst().open();
-     GpuNoise gpu = GpuNoise.create(device, noise)) {              // snapshots the facade's settings
-    var grid = new GpuNoise.Grid2D(1024, 1024, 0f, 0f, 1f, 1f);     // width, height, origin, step
-    float[] heights = gpu.fill2D(grid);                             // run, wait, read back
+try (GemmF16 gemm = GemmF16.create(device)) {              // FP16 A and B, FP32 C; create(device, Input, Precision)
+    var shape = GemmF16.Shape.of(m, n, k, 1f, 0f);          // dense: lda = k, ldb = ldc = n
+    gemm.encode(encoder, a, b, c, shape);                    // a, b: >= shape.aBytes(input), bBytes(input); c: cBytes(output)
+}
+var linear = GemmF16.Shape.ofTransposedB(tokens, out, in, 1f, 0f);       // C = X W^T, W stored out x in
+var heads = GemmF16.Shape.ofTransposedB(seq, seq, headDim, scale, 0f).batched(numHeads);   // one Q K^T per head
+var shared = GemmF16.Shape.of(m, n, k, 1f, 0f).withBatch(count, m * k, 0, m * n);         // stride 0: one B for all
+var gradient = GemmF16.Shape.ofTransposedA(out, in, tokens, 1f, 0f);    // dW = dY^T X, dY stored tokens x out
+```
 
-    GpuBuffer field = device.allocate(new BufferDescriptor(4 * grid.count(),
-            EnumSet.of(BufferUsage.STORAGE), Placement.PRIVATE));
-    try (var encoder = device.encoder()) {                          // or keep the result on the GPU
-        gpu.encode2D(encoder, grid, field, 0);
-        device.queue().submit(encoder).await(Duration.ofSeconds(10));
-    }
+- **Transposed B:** `Shape.ofTransposedB`, or `transposeB = true` with `ldb >= k`.
+- **Transposed A** (1.8.0): `Shape.ofTransposedA`, or `transposeA = true` with `lda >= m`. Every algorithm but
+  SKINNY takes it.
+- **Batches:** `batched(count)` packs the matrices densely one after another; `withBatch(count, strideA, strideB,
+  strideC)` sets the strides.
+  - **Sharing:** a stride of 0 shares one matrix across the batch.
+  - **Overlap:** C matrices may not overlap.
+  - **Dispatch:** the batch is the dispatch's z dimension.
+- **Column-major operands** (1.8.0): there are no column-major kernels. A column-major product is the row-major
+  `C^T = op(B)^T op(A)^T`, which `Shape.columnMajor(m, n, k, lda, ldb, ldc, alpha, beta, transposeA, transposeB)`
+  describes. Encode it with the buffers of A and B swapped.
+- **FP16 output:** `Precision.FP16` computes in FP32 as above, then rounds the result once to the nearest half.
+  Overflow gives infinity.
+- **`beta == 0`:** C is not read (as in BLAS), so it may hold anything.
+- **Buffer sizes:** transfers move whole 32-bit words, so round 2-byte buffers up to a multiple of 4 bytes.
+- **Refusal:** `create` throws `UNSUPPORTED` on a device without `FP16` when the inputs or C are FP16.
+- **Indexing:** element indices are 32-bit, so each operand, batch included, spans fewer than 2^32 elements.
+
+### Algorithms
+
+`GemmF16.create(device)` compiles every algorithm the device runs and picks one per shape;
+`create(device, algorithm, input, output)` runs one algorithm for every shape.
+
+| Algorithm | Runs on | Kernel | Order |
+|---|---|---|---|
+| `TILED` | every device | Slang (`gemm_body.slang`, `gemm_tile.slang`): 64 x 64 tiles, shared FP32 tiles and fused multiply-adds | fixed: `reference` |
+| `SIMDGROUP_MATRIX` | native Metal on Apple7+ GPUs (`SUBGROUP_MATRIX_F16`); FP16 and FP32 inputs | MSL (`metal/gemm_f16_simdgroup.metal`): 8 x 8 hardware multiply-accumulate | the hardware's |
+| `SKINNY` (1.8.0) | every device; `m <= 16`, A not transposed | Slang (`gemm_skinny_body.slang`): streams B once with every row of A | fixed: `referenceSkinny` |
+| `SMALL` (1.8.0) | every device | Slang (`gemm_small_body.slang`): 16 x 16 tiles, one element per thread | fixed: `reference` |
+
+- **The matrix kernel:** a group of four SIMD-groups computes a 64 x 64 tile, each SIMD-group a 32 x 32 quarter.
+  - **Interior tiles** (`k` a multiple of 8) load 8 x 8 blocks straight from device memory; the caches serve the
+    reuse. Transposed operands load their blocks transposed, in separate loops: testing the layout inside the loop
+    cost about 15 %.
+  - **Edge tiles** stage zero-filled copies in threadgroup memory.
+  - **Why the direct loads:** staging every tile in threadgroup memory, a half at a time, ran at 3.7 TFLOP/s.
+- **The skinny kernel** (the decode step of an LLM):
+  - **B transposed** (the weights of a linear layer): a group of 256 threads computes 16 columns. Each column's k
+    elements are split over 32 lanes in chunks of 8, and each thread computes 2 columns, so a value of A serves both.
+  - **B not transposed:** a group computes 64 columns, 16 lanes of 16 threads, each thread 4 adjacent columns.
+  - **The vector build:** with B transposed, every row on a multiple of 8 elements and the buffers at 16-byte
+    offsets, A and B are read 16 bytes per lane. Otherwise they are read as 32-bit words. Both builds sum in the
+    same order.
+  - **Lanes:** they combine in a fixed tree in group memory, never through subgroup operations, whose width differs
+    between devices.
+- **The small kernel:** each thread sums its element's k products in order, as TILED does, so it is bit for bit
+  `reference`. It wins wherever TILED's 64 x 64 tiles would be mostly padding or too few to fill the GPU.
+
+### Inputs (1.8.0)
+
+`GemmF16.Input`: FP16, BF16 or FP32. Every family has a kernel per input and output type, 30 Slang kernels in all.
+- **FP16 and BF16:** they widen exactly to FP32 in the kernel (BF16 by a shift), and their products are exact in
+  FP32. The fixed-order algorithms are therefore bit for bit their references on every device.
+  - **BF16** is never narrowed to FP16, whose exponent range is smaller.
+  - **Subnormals:** devices that flush FP32 subnormals (Apple GPUs) also flush BF16 subnormal inputs.
+- **FP32:** products round, so each step is one fused multiply-add.
+  - **The references** use `Math.fma`, and are bit for bit where the device reports `FUSED_FMA` (native Metal and
+    MoltenVK).
+  - **On lavapipe,** which rounds `fma` twice, results are within the bound.
+- **References:** `reference(algorithm, Elements a, Elements b, ...)` reads A and B through `GemmF16.Elements`
+  (`fp16`, `bf16`, `fp32`). `bf16ToFloat` and `floatToBf16` (ties to even) convert.
+- **The matrix kernel** takes FP16 and FP32. FP32 SIMD-group matrices ran at only 2.7 to 3.0 TFLOP/s at 4096^3,
+  against the tiled kernel's 4.9 to 5.3, so shape dispatch leaves them out for FP32 inputs.
+
+### Fused epilogues (1.8.0)
+
+`GemmF16.Epilogue` is applied to each element in FP32, in this order, before the one rounding to C's type:
+1. `r = fl(fl(alpha acc) + fl(beta c))`, as without an epilogue;
+2. `r + bias`, per column (`bias[j]`, a linear layer's bias) or per row (`bias[i]`), shared by every matrix of a
+   batch;
+3. the activation: ReLU (`Math.max(r, 0)`, so NaN stays NaN), GELU in its tanh form, or SiLU;
+4. `r * gate`, the gated linear unit: SiLU with the up projection as gate is SwiGLU (`Epilogue.swiGlu()`);
+5. `r + residual`.
+
+```java
+var ep = GemmF16.Epilogue.NONE.withBias(GemmF16.Epilogue.Bias.COLUMN).withActivation(GemmF16.Epilogue.Activation.GELU);
+gemm.encode(encoder, x, w, h, GemmF16.Shape.ofTransposedB(tokens, hidden, dim, 1f, 0f), ep, bias, null, null);
+```
+
+- **Operands:** gate and residual are laid out as C (`ldc`, `strideC`), and bias, gate and residual have C's
+  element type. Each is passed exactly when the epilogue uses it, else null; an unused slot binds a placeholder.
+- **Exactness:** bias, ReLU, gate and residual round as written, so TILED, SKINNY and SMALL stay bit for bit with
+  `reference(algorithm, ..., epilogue, bias, gate, residual)` (`Epilogue.exact()`).
+- **GELU and SiLU** use the device's `exp`, written so that its overflow and underflow give the right limits; they
+  are held to the bound. `contract(algorithm, input, output, epilogue)` states it.
+
+### Grouped GEMM (1.8.0)
+
+`encodeGrouped(encoder, a, b, c, problems, grouped, epilogue, bias, gate, residual)` runs many multiplies of
+different shapes in one dispatch, such as the experts of a mixture-of-experts layer.
+- **The table:** `problems` is a buffer of `Problem` records (48 bytes each: sizes, leading dimensions and element
+  offsets into the shared A, B, C and bias buffers). A kernel can write it, a router for example; `Problem.encode`
+  writes it from the host.
+- **Shared by all problems:** alpha, beta, the layouts and the epilogue (`Grouped`). `maxM` and `maxN` bound the
+  problems and size the dispatch.
+- **The kernel:** each problem runs the tiled kernel, so it is bit for bit `referenceGrouped`. Empty problems (an
+  expert with no tokens) cost nothing.
+- **Safety:** a problem that reaches outside a buffer, or beyond `maxM` or `maxN`, is skipped and reported through a
+  `KernelErrors` buffer, so the submission fails with `KERNEL_ERROR`.
+
+### Accuracy and reproducibility
+
+- **Contract:** before `alpha` and `beta`, `|C - exact| <= k * 2^-24 * sum |a b|`. Later kernel versions may sum in
+  another order, for example on matrix hardware, within the same bound.
+- **The accumulation** is FP32 for every input. A narrower accumulation would be a separate, named variant; there
+  is none. Every contract states its accumulation type and order (`contract(...)`).
+- **The fixed-order algorithms are reproducible across devices** that round FP32 add and multiply correctly:
+  - **TILED and SMALL:** each element is `acc = fma(a, b, acc)` over `k` in order. For FP16 and BF16 the product is
+    exact, so this is `fl(acc + a b)` whether or not the device fuses `fma`.
+  - **SKINNY:** element `q` of k goes to lane `(q / chunk) % L`, with `L` 32 and `chunk` 8 when B is transposed, 16
+    and 2 when not. Each lane sums in order of `q`, then lane `t` takes lane `t + w` for `w = L/2, ..., 1`.
+  - **The epilogue:** `fl(fl(alpha acc) + fl(beta c))`, with the add marked `NoContraction`, then the steps above.
+  - **Checking it:** the references compute the same bits on the CPU, and the tests require equality on native
+    Metal, MoltenVK and Mesa lavapipe (FP32 inputs where `FUSED_FMA` holds).
+  - **On the CPU:** NNJava can reproduce a GPU layer bit for bit.
+- **The matrix algorithm:** it is held to the bound only.
+  - **Measured:** on an M4 Max it matched `GemmF16.reference` bit for bit on every test shape, FP16 and FP32 inputs
+    alike. So that GPU's multiply-accumulate sums in order with FP32 rounding.
+  - **Not promised:** Apple does not document this, and other GPU generations are unverified.
+
+### Shape dispatch
+
+`GemmF16.create(device)` compiles every algorithm the device runs for the input type, all or none, and `encode`
+picks one per shape (`algorithm(shape)`) from `GemmF16.REGISTRY`, a kit `ShapeRegistry` (1.7.0).
+- **Reproducible mode:** it is TILED only.
+- **An explicit algorithm:** `create(device, algorithm, input, output)` runs that algorithm for every shape.
+- **The costs** (1.8.0) are estimated GPU times (`GemmF16.Costs`), fitted to sweeps on an Apple M4 Max
+  (`-Dgemm.shapes=true`, `-Dgemm.decode=true`; native Metal and MoltenVK agree):
+  - **TILED:** 5.5 TFLOP/s over its 64-padded work when the GPU is full, which takes about 100 groups. A 128^3
+    multiply (4 groups) runs at 4 % of that.
+  - **SMALL:** 2.15 TFLOP/s over its 16-padded work, full from about 190 groups.
+  - **SKINNY:** B at 400 GB/s when B is transposed (300 when not), slower by 17 % (45 %) per extra row of A. It is
+    offered only for decode-sized products: k of at least 256 and at least 32 groups.
+  - **SIMDGROUP_MATRIX:** 0.5 of TILED's time from `m = 64`, 0.75 with B transposed and `m <= 16`, else 1.5.
+  - **Checked:** on all 46 measured shapes the model picks the fastest algorithm or one within 1.2 times of it,
+    with the matrix kernel and without (`GemmF16Test.costModelPicksTheMeasuredFastest`).
+- **Some measured choices** (GPU time relative to TILED, M4 Max):
+
+  | Shape (m x n x k x batch) | B | Fastest | Its time | Matrix kernel |
+  |---|---|---|---|---|
+  | 1 x 4096 x 4096 | transposed | SKINNY | 0.14 | 0.68 |
+  | 16 x 4096 x 4096 | as stored | SMALL | 0.59 | 1.63 |
+  | 128 x 128 x 128 | as stored | SMALL | 0.29 | 0.76 |
+  | 16 x 16 x 16 x 4096 | as stored | SMALL | 0.26 | 2.25 |
+  | 512 x 512 x 512 | as stored | matrix | 0.52 | 0.52 |
+  | 2048 x 2048 x 128 | as stored | matrix | 0.57 | 0.57 |
+
+- **Checking it:** `REGISTRY.checkLimits(device, shape)` compiles every variant the device supports and checks it
+  against the pipeline's and the device's limits. The tests run it on every backend.
+
+### Decode bandwidth (1.8.0)
+
+`-Dgemm.decode=true` measures the decode products and reports them as GB/s of B and as a share of the device's
+streaming-read bandwidth, measured in the same run as a row sum over 256 MiB. On an M4 Max that measurement varies
+between runs, from 415 to 516 GB/s (nominal 546).
+
+| m = 1, n = k = 4096 | B transposed | B as stored |
+|---|---|---|
+| TILED (1.7.0) | 53 GB/s | 67 GB/s |
+| SKINNY, FP16 weights | 378-408 GB/s, 77-96 % | 304-345 GB/s, 59-67 % |
+| SKINNY, BF16 weights | 368 GB/s, 89 % | 294 GB/s, 71 % |
+| SKINNY, FP32 weights | 395 GB/s, 80 % | 511 GB/s |
+
+- **Rows of A:** each extra row costs about 17 % with B transposed: 52 % of TILED's time at `m = 16`.
+- **MoltenVK** runs the same kernels at the same rates.
+
+### Performance
+
+Measured on an Apple M4 Max (40-core GPU, macOS 27). The figures are GPU time (`GpuSubmission.gpuTime`) over
+back-to-back multiplies in one submission (`-Dgemm.benchmark=true`; `-Dgemm.input` picks the input type). MoltenVK
+runs the Slang kernels.
+
+| Size (m = n = k) | Metal, `SIMDGROUP_MATRIX` | Metal, `TILED` | MoltenVK, `TILED` |
+|---|---|---|---|
+| 512 | 7.8 TFLOP/s | 3.9 TFLOP/s | 3.0 TFLOP/s |
+| 1024 | 11.3 TFLOP/s | 5.0 TFLOP/s | 4.6 TFLOP/s |
+| 2048 | 12.8 TFLOP/s | 5.6 TFLOP/s | 5.4 TFLOP/s |
+| 4096 | 12.7 TFLOP/s | 5.3-5.7 TFLOP/s | 5.4 TFLOP/s |
+
+- **Inputs at 4096^3:** TILED runs 5.3 TFLOP/s with FP16, 5.1 with BF16 and 5.3 with FP32; the matrix kernel 12.7
+  with FP16 and 2.7 to 3.0 with FP32.
+- **The tiled kernel:** a group of 16 x 16 threads computes a 64 x 64 tile, each thread 4 x 4 outputs. k advances in
+  steps of 16 through shared FP32 tiles.
+- **Alternatives measured on the same GPU:**
+  - 128 x 128 tiles with 8 x 8 per thread: 3.6 TFLOP/s;
+  - steps of 32: 4.2 TFLOP/s.
+- **Unrolling:** the fixed loops are `[ForceUnroll]`ed. The shader build compiles at `-O0`, and without unrolling the
+  SPIR-V keeps the accumulators as indexed arrays. MoltenVK then ran 14 times slower: 376 against 5,261 GFLOP/s.
+- **Epilogues** cost nothing measurable: the 4096^3 rates are the same with the 1.8.0 parameter block.
+- **Peak:** the tiled kernel reaches about a third of the GPU's FP32 peak, and the matrix kernel about three
+  quarters.
+
+## Quantized weights (1.9.0)
+
+Decode is limited by memory bandwidth, so weights in fewer bytes are faster: 4-bit weights with block 32 take 0.28
+of FP16's bytes.
+
+### `QuantizedMatrix`: the block formats
+
+A `rows x cols` matrix (a linear layer's `n x k` weights) is quantized by blocks of 32 or 64 along its rows. Each
+block holds integer codes and FP16 parameters; the formats are compatible in meaning with the common Q8_0, Q4_0 and
+Q4_1 schemes.
+
+| Format | Value | Codes | Parameters | Bytes per weight (block 32) |
+|---|---|---|---|---|
+| `Q8` | `q d` | -127 .. 127 | `d = fp16(max abs x * (1/127))` | 1.0625 |
+| `Q4` | `q d` | -8 .. 7 | `d = fp16(v * (-1/8))`, `v` the value of largest magnitude, which maps to -8 | 0.5625 |
+| `Q4M` | `fl(q d + m)` | 0 .. 15 | `m = fp16(min)`, `d = fp16((max - min) * (1/15))` | 0.625 |
+
+- **Block size:** 32, 64 or 128 (1.9.1; the group size of GPTQ and AWQ models).
+- **K formats** (1.9.1; llama.cpp's Q4_K, Q5_K and Q6_K, the formats most GGUF models ship in):
+
+  | Format | Value | Codes | Scales | Bytes per weight |
+  |---|---|---|---|---|
+  | `Q4K` | `fl(D q - M)` | 0 .. 15 | per 256: FP16 `d`, `dmin`; per 32: 6-bit `sc`, `mn`; `D = d sc`, `M = dmin mn` | 0.578 |
+  | `Q5K` | `fl(D q - M)` | 0 .. 31 | as Q4K | 0.703 |
+  | `Q6K` | `fl(D q)` | -32 .. 31 | per 256: FP16 `d`; per 16: int8 `sc`; `D = d sc` | 0.828 |
+
+  - **Exact:** `D` and `M` are exact in FP32, and the values are bit for bit llama.cpp's dequantization.
+  - **Encoding:** `quantize` has a simple encoder: scales from each sub-block's range, codes nearest. llama.cpp's
+    tools search the scales and are more accurate; import their output with `GgufBlocks`. There is no GPU encoder
+    for these formats.
+  - **Layout:** a code plane in element order, then Q5K's and Q6K's high bits (`highOffset`), then the scales,
+    including llama.cpp's 12 packed scale bytes as they are. It is within 3 % of llama.cpp's size.
+- **Codes:** each is the integer nearest to `x / d` (Q4M: `fl(x - m) / d`), ties to even, then clamped. A block with
+  `d = 0` has codes 0.
+- **The same bits on every device:**
+  - **Scales:** one correctly rounded multiply, never a division (GPU division is not correctly rounded). The
+    reciprocal constants are Java's `1f / 127f` and `1f / 15f`.
+  - **Codes:** an estimate, corrected by comparing with the exact midpoints `(2c + 1) d / 2`.
+  - **FP16 rounding:** in integer arithmetic on the GPU, as `Float.floatToFloat16`.
+- **Layout:** codes row-major (Q8 one byte, Q4 and Q4M a nibble each, element `2t` low), then from a 16-byte boundary
+  the block parameters, row-major (`d`, or `d, m`). `bytes()`, `parameterOffset()` and `rowCodeBytes()` give it.
+- **Refusals:** values must be finite and each block's scale must fit FP16.
+- **Accuracy:** `errorBound()`: half a step inside the code range, plus Q4M's FP16 rounding of the minimum.
+- **Apple GPUs** flush FP32 subnormals, so `Quantize` flushes subnormal weights, which the CPU encoder does not.
+
+```java
+var w = new QuantizedMatrix(QuantizedMatrix.Format.Q4, 32, n, k);
+byte[] packed = w.quantize(weights);                       // or Quantize.pack on the GPU: the same bytes
+```
+
+### `GgufBlocks`: llama.cpp's blocks (1.9.1)
+
+`fromGgml(type, data, offset, rows, cols)` converts a tensor's GGML blocks to a packed `QuantizedMatrix`, and
+`toGgml` converts back. No information is lost: the codes and scales move unchanged.
+
+- **Types:** `Q4_0`, `Q4_1` and `Q8_0` (block 32), and `Q4_K`, `Q5_K` and `Q6_K`.
+- **Shapes:** a GGUF tensor of `ne0 x ne1` is `ne1` rows of `ne0`, so a linear layer's weights are `rows = n`,
+  `cols = k`.
+- **Not included:** reading the GGUF container (header, metadata, tensor table) is left to the caller;
+  `bytes(type, rows, cols)` gives a tensor's size.
+- **Checked against gguf-py** (llama.cpp's Python package), bit for bit:
+  - **Synthetic blocks:** every supported type (`ggml-blocks.bin`, written by `scripts/ggml-oracle.py`).
+  - **Real models (opt-in):** with `-Dgguf.samples`, slices of real models' Q4_0, Q4_K, Q6_K and Q8_0 tensors. They
+    import, dequantize on the GPU and multiply bit for bit on native Metal, MoltenVK and lavapipe.
+
+### `Quantize`: on the GPU
+
+`pack(encoder, values, matrix, packed)` and `unpack(encoder, matrix, packed, values)` quantize FP32 weights already on
+the GPU and dequantize them, bit for bit as `QuantizedMatrix.quantize` and `dequantize`. `pack` takes Q8, Q4 and
+Q4M; `unpack` takes every format. A non-finite value, or a
+scale beyond FP16, fails the submission with `KERNEL_ERROR`.
+
+### `QuantizedGemm`
+
+`C = epilogue(alpha * A * W^T + beta * C)`, with A FP16 or BF16 activations and W a packed `QuantizedMatrix`,
+dequantized inside the kernel.
+
+```java
+try (var gemm = QuantizedGemm.create(device, GemmF16.Input.FP16, Precision.FP32)) {
+    gemm.encode(encoder, x, w, packedBuffer, y, GemmF16.Shape.ofTransposedB(tokens, n, k, 1f, 0f));
 }
 ```
 
-- **Grid kernels**
-  - `noise_grid_2d` and `noise_grid_3d` (`encode2D`, `encode3D`);
-  - `noise_warp_grid_2d` and the new `noise_warp_grid_3d` use separate warp and sampling settings.
-    Create either with `GpuNoise.createWarped(device, warpFacade, noiseFacade)`. Call `encode3D` to write a warped
-    volume directly into a device buffer, or `fill3D` to read it into a Java array. The warp and the sampled field
-    each use their own 3D rotation. The 3D warped fill is in development after 1.15.0.
-- **Grid points:** point `(x, y[, z])` is at `origin + float(index) * step` per axis, computed in float. Outputs are
-  FP32: 2D grids are row-major; 3D grids have x fastest, then y, then z.
-- **Convenience fills:** `fill2D`/`fill3D` encode into a shared buffer that the instance reuses, wait, and copy out
-  through a mapping.
-- Plain fills pack the facade's 16 settings words (`NoiseShaders.settingsWords`) followed by grid dimensions,
-  offset, origins and steps. Both warped blocks use 124 bytes. The 3D warp packs
-  13 sampling words, 9 warp words including rotation, and 9 grid words. The dispatch supplies the exact depth.
-- **Dispatch:** groups of 64 threads, `(ceil(width / 64), height, depth)` groups. The kernels guard the last partial
-  group.
-- **Specialization:** each instance compiles its pipeline on first use, with the noise type and fractal type (and the
-  warp's mode and type) as specialization constants. This is up to 1.24 times faster than one generic kernel on
-  Metal and up to 1.43 times faster on MoltenVK (see the
-  [benchmarks](benchmarks-noise.md#specialized-against-generic-kernels)).
-- **Limits** (checked on the host):
-  - each grid dimension is at most `2^24`, so every index is an exact float;
-  - `offset + count` fits 32-bit indices;
-  - the group counts fit the device;
-  - `2 |coordinate| frequency lacunarity^(octaves - 1) < 2^30`, because the GPU's lattice cells are 32-bit ints.
-- **The mock backend** runs only its `vector_add` kernel, as for every primitive. `MockGpuNoiseTest` covers the
-  argument checks and the refusal of the pipeline. The kernels run in `MetalGpuNoiseTest` and `VulkanGpuNoiseTest`.
+- **Shapes:** a `GemmF16.Shape` with B transposed, whose `n` and `k` are W's. A batch of A and C shares W. The
+  epilogues are `GemmF16`'s.
+- **Algorithms:** `SKINNY` for `m <= 16` (decode) and `TILED` beyond (prefill).
+  - **SKINNY:** a row of W's blocks is dealt to 32 lanes, each lane adding its blocks in order, then a fixed tree.
+  - **TILED:** 64 x 64 tiles, k in steps of 32, each block's term added as the block ends.
+  - **Specialization:** the pipelines are compiled on first use per format, block size and (SKINNY) rows tier (1, 4
+    or 16). A decode step then holds one row of accumulators instead of sixteen.
+  - **The K formats** work in units of 32 elements: a Q4K or Q5K sub-block adds `fl(fl(D s) - fl(M sum a))`, and a
+    unit of Q6K adds its two sub-blocks' `fl(D s)` in turn.
+  - **Group memory:** the tiled kernel stages each unit's scales with the tiles (reading them after the step's
+    barrier made Q4K prefill take 64 ms instead of 4.0). It packs two rows of A per word, to stay within 16 KiB.
+- **Accuracy: the same bits on every device,** native Metal, MoltenVK and lavapipe:
+  - **Exact products:** an activation (11 or 8 significant bits) times a code (at most 8) is exact in FP32. So each
+    block's `s = sum a q` depends only on its order, which both algorithms fix.
+  - **Unfused terms:** the block adds `fl(d s)`, and Q4M also `fl(m sum a)`, with the adds unfused.
+  - **The reference:** `QuantizedGemm.reference` computes the same bits. Against A times the dequantized W, the error
+    is within `(k + 2) 2^-24 sum |a w|`.
+- **Decode, measured** (`-Dquant.decode=true`): M4 Max, m = 1, GPU time per product (1.9.1).
+  - **Method:** the quantized weights rotate through copies over 256 MiB, so the system cache cannot serve them.
+    Each figure is the best of rounds of about 20 ms, after a warm-up round.
 
-### Analytic value and gradients
+  | n x k | FP16 (`GemmF16` SKINNY) | Q8 | Q4 | Q4M | Q4M, block 128 | Q4K | Q5K | Q6K |
+  |---|---|---|---|---|---|---|---|---|
+  | 4096 x 4096 | 87 us | 44 (2.0x) | 29 (3.0x) | 30 (2.9x) | 38 (2.3x) | 30 (2.9x) | 38 (2.3x) | 41 (2.1x) |
+  | 11008 x 4096 | 254 us | 108 (2.4x) | 62 (4.1x) | 68 (3.8x) | 76 (3.3x) | 68 (3.7x) | 85 (3.0x) | 92 (2.8x) |
+  | 4096 x 11008 | 229 us | 112 (2.0x) | 68 (3.4x) | 74 (3.1x) | 87 (2.6x) | 75 (3.1x) | 94 (2.4x) | 101 (2.3x) |
 
-A plain `GpuNoise` computes the field and its derivative at the same world position in one dispatch. Use this for terrain slopes that should agree at a point sampled at different levels of detail. All six noise sources, all five noise fractals, cellular settings and 3D rotations follow the Java `NoiseDerivatives` conventions. For a warped or previously modified scalar grid, `GpuGridDerivatives` computes slopes from adjacent samples.
+  - **More rows:** at m = 4 the quantized product runs 1.2 to 2.3 times faster than FP16. At m = 16 it ranges from
+    about even (Q4, Q8) to half (Q6K).
+- **Prefill:** TILED takes 3.5 to 4.1 ms at 512 x 4096 x 4096 for every format (4.2 to 4.9 TFLOP/s), a little below
+  the FP16 tiled kernel's 5.3. The matrix kernel's
+  12.7 TFLOP/s for FP16 weights has no quantized form yet.
+
+## `Softmax`
+
+`y[j] = exp(s[j] - max) / sum exp(s[j'] - max)` over each row of an `m x n` matrix of FP32 scores. Masked columns
+are 0.
 
 ```java
-var tile = new GpuNoise.Grid2D(257, 257, -32, -32, 0.25f, 0.25f);
-try (var gpu = GpuNoise.create(device, noise)) {
-    float[] samples = gpu.fillWithGradient2D(tile);
-    int index = 3 * (y * tile.width() + x);
-    float height = samples[index], dx = samples[index + 1], dy = samples[index + 2];
-    gpu.encodeWithGradient2D(encoder, tile, outputBuffer, floatOffset);
+try (Softmax softmax = Softmax.create(device, Precision.FP16)) {      // FP16 output feeds GemmF16 directly
+    softmax.encode(encoder, scores, probs, Softmax.Shape.of(rows, cols).causal(cols - rows).batched(heads));
 }
 ```
 
-`fillWithGradient3D` and `encodeWithGradient3D` write four floats per point in the order value, dx, dy, dz. Both grid types write x fastest. Readback overloads accept a reusable array and an offset in floats. On a prepared `GpuWorldNoise` window, `fillWithGradient(seed)` and `encodeWithGradient(encoder, seed, buffer, floatOffset)` reuse the window’s double-coordinate lattice table. An overlap between separately prepared windows has the same derivatives at shared global indices.
+- **Causal mask:** row `r` sees columns `0 .. r + causalOffset`. With a cache of `n` keys and `m` new queries the
+  offset is `n - m`.
+- **Batches:** the batch is the dispatch's z dimension.
+- **The kernel:** one group of 256 threads per row. The max and the sum are combined by a fixed tree, so a device's
+  result doesn't depend on scheduling. The row's max and sum live in their own group variables, because Slang's
+  SPIR-V target may reread a local copy of a groupshared value after a barrier.
+- **Accuracy:** `exp` is the device's own, so results are bounded, not bit-identical across devices. For an unmasked
+  element, with `x = s - max` and `xbar` the softmax-weighted mean of `|x|`:
+  `|y - exact| <= (n + 10 + 2|x| + 2 xbar) 2^-24 exact + 2^-126`, plus one rounding to half for FP16. The `2^-126`
+  allows for Apple GPUs flushing subnormal results to zero.
+- **Measured:** the tests check every element on native Metal, MoltenVK and lavapipe. FP32 output stays within a
+  quarter of the bound; FP16 output is dominated by its final rounding.
 
-Derivatives include frequency, skew or rotation, octave scaling, and changes to amplitude from fractal weighting. At a cellular tie, absolute-value crease or ping-pong fold the shader follows the branch selected by the Java analytic sampler. Ordinary grids transform coordinates in FP32, so rounding near a branch boundary can select a different one-sided slope. Prepared windows select their lattice cells in Java double precision. On an M4 Max, the native Metal and MoltenVK suites each compared 137,808 value and derivative components against Java, with a largest absolute difference of 7.63e-6 on the tested grids. [Analytic and sampled-gradient benchmarks](benchmarks-noise.md#analytic-value-and-gradients)
+## `AttentionF16`
 
-### Large-world terrain grids
-
-`GpuWorldNoise` prepares a 2D tile or 3D volume from double-precision coordinates. Use it when terrain features must survive far from the origin or independently generated chunks must share samples along their boundary. Java prepares the lattice geometry once. Each GPU dispatch evaluates the configured field at those cells with a caller-selected seed. This API is on the development branch after DynamisGPU 1.15.0.
+`O = softmax(scale Q K^T + mask) V` for every head.
+- **Layout:** Q is `[heads][queries][headDim]`, K and V `[heads][keys][headDim]`, all FP16, densely packed. O has the
+  layout of Q, in FP16 or FP32.
 
 ```java
-import org.dynamisengine.gpu.noise.GpuWorldNoise;
-import org.dynamisengine.gpu.noise.GpuWorldNoise.Axis;
-
-var noise = new FastNoiseLite(1337);
-noise.SetNoiseType(FastNoiseLite.NoiseType.Perlin);
-var y = new Axis(-1.0e12, -0.25, 0);
-try (var west = GpuWorldNoise.prepare2D(device, noise, 257, 257, new Axis(1.0e12, 0.25, 0), y);
-     var east = GpuWorldNoise.prepare2D(device, noise, 257, 257, new Axis(1.0e12, 0.25, 256), y)) {
-    float[] a = west.fill();
-    float[] b = east.fill();              // a[row * 257 + 256] equals b[row * 257]
-    west.fill(42, a, 0);                  // reuse the window and destination with another seed
+try (AttentionF16 attention = AttentionF16.create(device, Precision.FP16)) {
+    var shape = AttentionF16.Shape.of(heads, queries, keys, headDim).asCausal();   // scale = 1/sqrt(headDim)
+    attention.encode(encoder, q, k, v, o, scores, probs, shape);   // scores: shape.scoresBytes(); probs: probsBytes()
 }
 ```
 
-Each axis evaluates `origin + (double)(first + localIndex) * step`. Adjacent windows use the same origin and step and choose signed 64-bit first indices. This gives both windows the same arithmetic for every shared point, including non-binary and negative steps. The limits are Java double precision, valid signed 64-bit sample indices and signed 64-bit lattice cells at each octave. Beyond the precision of a double, adjacent inputs can coincide even on the CPU.
+- **The steps:** it records three dispatches.
+  1. `S = scale Q K^T`: `GemmF16` with transposed B, FP32.
+  2. `P = softmax(S)`: FP16, causal if asked.
+  3. `O = P V`.
+- **Algorithm:** both products use the fastest `GemmF16` algorithm the device has.
+- **Memory:** the scratch buffers hold `heads * queries * keys` scores and probabilities, so memory grows with the
+  square of the sequence. A fused (flash) kernel is planned.
+- **Causal:** query `i` sees keys `0 .. i + keys - queries`, so new queries at the end of a KV cache see the whole
+  cache. One decode step (`queries = 1`) sees every key.
+- **Accuracy:** the error of O is the composition of the steps' bounds.
+  - The scores' `GemmF16` error perturbs P by at most `2 P max|dS|`.
+  - `Softmax` adds its bound, and P adds one rounding to half.
+  - The value product adds `(keys + 2) 2^-24 sum P |V|`, then the rounding of O.
+  - The tests check every element of O against that composition, computed in double precision from the same half
+    inputs: on native Metal, MoltenVK and lavapipe, for causal and unmasked shapes and both outputs. The worst
+    measured error is 37 % of the bound.
+- **Measured** on an Apple M4 Max (native Metal, `SIMDGROUP_MATRIX`), 32 heads, head dimension 128, causal, FP16, by
+  GPU time:
 
-`prepare3D(device, noise, width, height, depth, x, y, z)` accepts three axes. `encode(encoder, seed, out, offset)` writes x-fastest FP32 values starting at a float-element offset. The result can feed a gradient or normal pass on the same encoder. Keep the window open until submission completes. `fill(seed, dest, offset)` waits and copies to Java. Settings are captured when preparing the window.
+  | Sequence | Time | Dense-equivalent rate |
+  |---|---|---|
+  | 512 | 0.82 ms | 5.3 TFLOP/s |
+  | 1024 | 2.1 ms | 8.1 TFLOP/s |
+  | 2048 | 7.4 ms | 9.3 TFLOP/s |
 
-| Coordinate storage | Bytes |
-|---|---:|
-| Independent axes (Perlin, Value, ValueCubic, Cellular in 2D or unrotated 3D) | 8 × sampled octaves × sum of axis lengths |
-| Skewed or rotated grid with explicit octave coordinates | 8 × sampled octaves × dimensions × points |
-| Skewed or rotated grid with exactly representable power-of-two octaves | 8 × dimensions × points |
+  The rate counts both products in full. A causal mask makes half of the scores unnecessary, so a kernel that skips
+  them would do better.
 
-`coordinateBytes()` reports the actual table size, excluding output. For growing power-of-two lacunarity the compact form shifts an integer cell and 31 exact fractional bits. If any coordinate needs more fractional bits, the window uses explicit octave tables. The device storage limit and Java's mapped-buffer size limit apply. Splitting a large grid into smaller windows with the same axis definitions preserves seams.
+## Planned
 
-All six facade sources, the five noise fractals, 3D rotations and cellular modes use the Java 1.3.0 lattice convention. Java selects the cell before rounding its local offset to FP32. The shader hashes the cell's low word, as the Java generators do. The Metal and MoltenVK suites on the M4 Max matched all 25,819 direct Java comparisons bit for bit, including negative origins, wrapping hash words, half-cell ties and a 62-bit octave shift. Across the four benchmark grids, all 1,048,576 outputs on each backend matched Java’s parallel bulk fill bit for bit. The tests also checked every overlap of eight independently prepared subvolumes. Domain-warped grids, compiled graphs and 4D slices retain their existing coordinate APIs. [Setup, one-shot and reused-window timings](benchmarks-noise.md#large-world-terrain-grids)
-
-### Animated 4D slices
-
-A plain `GpuNoise` instance samples the four-dimensional field into one x-fastest FP32 volume. Pass the fourth coordinate in world units for each frame. The same pipeline and output buffer can serve the entire animation. This API is in development after DynamisGPU 1.15.0.
-
-```java
-var noise = new FastNoiseLite(1337);
-noise.SetNoiseType(FastNoiseLite.NoiseType.Perlin);
-var grid = GpuNoise.Grid3D.cube(128, -64, -64, -64);
-try (var gpu = GpuNoise.create(device, noise); var encoder = device.encoder()) {
-    float[] frame = gpu.fill4D(grid, 0.0f);
-    gpu.fill4D(grid, 0.25f, frame, 0);                // reuse a Java array
-    gpu.encode4D(encoder, grid, 0.5f, density, 0);    // record a fill into a storage buffer
-    try (var done = device.queue().submit(encoder)) {
-        if (!done.await(Duration.ofMinutes(1))) throw new IllegalStateException("GPU frame timed out");
-    }
-}
-```
-
-Volume element `(z * height + y) * width + x` samples `(originX + x * stepX, originY + y * stepY, originZ + z * stepZ, w)`. Both offsets count floats. `encode4D` can feed a subsequent `GpuGridDerivatives` dispatch on the same encoder. The `noise_slice_4d` kernel takes one writable storage buffer and 108 bytes of parameters.
-
-Perlin, Value, ValueCubic and Cellular use their four-dimensional lattices. OpenSimplex2 and OpenSimplex2S share the Java 4D simplex field. All five noise fractals, cellular distance functions and cellular return types follow the Java facade. The two domain-warp fractal enum values select single-octave sampling, as in Java. Warp composition via `createWarped` and compiled node graphs support 2D and 3D grids.
-
-Java `fillGrid4D` keeps world coordinates in double. The GPU evaluates coordinates, simplex skew and octave scaling in FP32. On M4 Max, all 48 source/fractal combinations on a 67 × 3 × 2 volume at `w = -2.375` agreed with Java within 1.52e-6 on both native Metal and MoltenVK. A separate sweep over every cellular distance and return mode with zero and nonzero jitter matched Java exactly, including half-cell ties. These measurements apply to the tested coordinates. Large coordinates lose fractional precision, and a rounded coordinate near a cellular boundary can select a different cell. The host checks all four axes against the 32-bit lattice limit, including the simplex skew and highest octave. [4D slice timings](benchmarks-noise.md#animated-4d-slices)
-
-### Compiled noise graphs
-
-`GpuNoiseGraph.compile(device, root)` takes a FastNoiseLite Nouveau 1.3.0 `NoiseNode` from the ordinary fluent graph API. The bridge builds and uploads the program once. Each call supplies its own seed, shape and world coordinates. Each GPU thread evaluates one point. Shared node instances run once at that point, and the result is a scalar FP32 grid with X varying fastest. This API is in development after DynamisGPU 1.15.0.
-
-| Graph nodes | Supported operations |
-|---|---|
-| Sources | Constant, Perlin, Value, ValueCubic, Cellular, OpenSimplex2 and OpenSimplex2S with their 3D rotations |
-| Configured facade | `fastNoiseLite(settings)` with its configured sampling fractal, cellular settings and rotation. The call's evaluation seed overrides the stored seed. |
-| Arithmetic | Add, subtract, multiply, min, max, absolute value, invert, clamp and three-input blend. Blend uses the control value directly and supports extrapolation. |
-
-```java
-NoiseGraph g = NoiseGraph.create();
-NoiseNode field = g.perlin().frequency(0.03125)
-        .add(g.value().frequency(0.0625).multiply(0.375)).clamp(-0.75, 0.75);
-var grid = GpuNoise.Grid3D.cube(128, -64, -64, -64);
-try (var graph = GpuNoiseGraph.compile(device, field);
-     var derivatives = new GpuGridDerivatives(device);
-     var encoder = device.encoder()) {
-    // density and normals are caller-owned storage buffers of 4 and 12 bytes per point.
-    graph.encode3D(encoder, 1337, grid, density, 0);
-    derivatives.encodeSurfaceNormals3D(encoder, grid, density, 0, normals, 0);
-    try (var submission = device.queue().submit(encoder)) {
-        if (!submission.await(Duration.ofSeconds(30))) throw new IllegalStateException("GPU timed out");
-    }
-}
-```
-
-Use `fill2D(seed, grid)` or `fill3D(seed, grid)` for synchronous Java readback. Both have overloads accepting a destination array and float offset. `encode2D` and `encode3D` take a device buffer and float offset. All paths reuse the compiled program. Use each instance on one thread and close it after use.
-
-Compilation rejects unsupported nodes such as coordinate transforms, seed offsets, warp nodes, standalone fractal nodes, 4D or user-defined generators. It also rejects constants and bounds that overflow finite FP32, and graphs requiring more than 32 simultaneously live values in dependency order. Slots are reused after last use, so long chains can fit. Each source is subject to the regular GPU lattice reach check at dispatch.
-
-**Precision.** Source nodes follow the FP32 noise contract below. Constants, frequencies and clamp limits round to float. Arithmetic rounds at each node, and errors from a source can propagate or grow along the graph. The Java graph evaluates coordinates and combiners in double. In the M4 Max suite, all 11,792 source samples per backend matched the independent FP32 reference bit for bit. The largest observed difference against the Java graph was 0.00107 at a 3D simplex branch boundary. The shared-subgraph arithmetic test matched its independent FP32 expression on both backends. [Measured graph throughput](benchmarks-noise.md#compiled-noise-graphs)
-
-### Gradients and normals from device buffers
-
-`GpuGridDerivatives` takes a scalar grid already in device memory and writes one packed vector per sample. It works with a plain noise fill, a warped fill, or any producer with the same FP32 layout. This pass is in development after 1.15.0.
-
-| Method | Floats per sample | Output |
-|---|---:|---|
-| `encodeGradients2D` | 2 | World-space slopes dx, dy |
-| `encodeHeightNormals2D` | 3 | Unit XYZ normal to z = heightScale × value |
-| `encodeGradients3D` | 3 | World-space slopes dx, dy, dz |
-| `encodeSurfaceNormals3D` | 3 | Unit gradient toward increasing density, or (0, 1, 0) for length below 0.0001 |
-
-Both offsets count individual floats. Input and output storage bindings must be disjoint. The signed spacing on each axis determines the derivative. Interior samples use centered differences, the two edges use one-sided differences, and a singleton axis has slope zero. For tile boundaries that need to match an adjoining tile, include a one-sample border and use the interior. Use finite field values and representable FP32 slopes. Devices can flush subnormal floats.
-
-```java
-var grid = GpuNoise.Grid3D.cube(128, -64, -64, -64);
-var storage = EnumSet.of(BufferUsage.STORAGE);
-try (var noise = GpuNoise.createWarped(device, warp, field);
-     var derivatives = new GpuGridDerivatives(device);
-     var density = device.allocate(new BufferDescriptor(4L * grid.count(), storage, Placement.PRIVATE));
-     var normals = device.allocate(new BufferDescriptor(12L * grid.count(), storage, Placement.PRIVATE));
-     var encoder = device.encoder()) {
-    noise.encode3D(encoder, grid, density, 0);
-    derivatives.encodeSurfaceNormals3D(encoder, grid, density, 0, normals, 0);
-    // Record the consumer of normals here.
-    try (var submission = device.queue().submit(encoder)) {
-        if (!submission.await(Duration.ofSeconds(30))) throw new IllegalStateException("GPU timed out");
-    }
-}
-```
-
-The `grid_derivatives` kernel uses two storage bindings and 44 bytes of parameters. Its result measures the slope at the supplied grid resolution. [Timings for resident results and Java readback](benchmarks-noise.md#gradients-and-normals-of-sampled-grids)
-
-### Where the shader comes from, and rebuilding it
-
-- **The source:** `dynamis-gpu-noise/src/main/slang/fastnoiselite.slang` is fastnoiselitenouveau 1.3.0's
-  `NoiseShaders.slangSource()`, copied byte for byte. `NoiseSlangSourceTest` fails, naming the first differing line,
-  when it differs from the library jar on the class path.
-- **The kernels:** `noise_common.slang` (the flattened settings and the specialization constants),
-  `noise_grid_2d.slang`, `noise_grid_3d.slang`, `noise_warp_grid_2d.slang` and `noise_warp_grid_3d.slang`, listed in `kernels.list`. They
-  `#include` the module.
-- The large-world kernels consume local offsets and integer cell indices. The rebuild script runs `scripts/gen-noise-lattice.py` to derive their generator entry points from the pinned Slang source. CI checks that the generated include matches.
-- **After updating the library** (bump `fastnoiselitenouveau.version` in the root POM):
-
-  ```sh
-  unzip -p ~/.m2/repository/com/cognitivedynamics/fastnoiselitenouveau/<version>/fastnoiselitenouveau-<version>.jar \
-    com/cognitivedynamics/noisegen/shaders/fastnoiselite.slang > dynamis-gpu-noise/src/main/slang/fastnoiselite.slang
-  sh scripts/build-slang-kernels.sh          # all libraries; the noise kernels go to
-                                             # dynamis-gpu-noise/src/main/resources/org/dynamisengine/gpu/noise/kernels
-  mvn -pl dynamis-gpu-metal,dynamis-gpu-noise -am -Pmetal-native,metal-hardware test
-  ```
-
-  Then commit the source and the regenerated kernels. `ShaderBuildTest` (dynamis-gpu-shaders) rebuilds them and
-  checks the manifest's source hash, so stale kernels fail.
-
-### Accuracy
-
-The GPU computes in float. The Java facade keeps world coordinates in double until it reaches the lattice. The
-contract is `GpuNoise.contract()`, with two statements for every element:
-
-1. **The float pipeline, exact up to the device's division and square root.**
-   - **The reference:** `GpuNoiseReference` replays the kernels' coordinate pipeline in Java float arithmetic: grid
-     point, frequency, 2D skew, 3D rotation, octave scaling and the 2D or 3D warp. It evaluates the facade's own generator
-     classes on the result.
-   - **The bound:** `|gpu - reference| <= 2^-100 + k (8 + 4 octaves) 2^-24 (1 + |v|)`, where `k = 1` if a device
-     division or `sqrt` is evaluated (fractal bounding, the warp, Euclidean cellular, `Distance2Div`) and `k = 0`
-     otherwise. The `2^-100` term allows for subnormals that Apple GPUs flush to zero.
-   - **Measured on the M4 Max:** about 9.0 million elements per backend, on native Metal and MoltenVK. All are bit for
-     bit; the worst error / bound is 0. Ninety-four OpenSimplex2 3D outputs are -0 where the reference is +0, with
-     equal values; that is consistent with Slang folding `0.0f + v`.
-   - **Apple GPUs only:** the bound holds on devices that round unmarked multiplies as written, as Apple GPUs do
-     (native and through MoltenVK). `ShaderBuild` marks additions `NoContraction` but not multiplies, and other Vulkan
-     drivers may reassociate or fuse them. The noise suite therefore runs on the Apple GPU CI jobs, not on lavapipe.
-   - **Checking the reference:** where no coordinate rounds (power-of-two frequency and lacunarity, exactly
-     representable points, no skew or rotation), the reference equals the facade bit for bit
-     (`GpuNoiseReferenceTest`, 80 configurations and the BasicGrid warp).
-2. **Against the facade:** `FastNoiseLite.fillGrid2D/3D`, or `DomainWarp` followed by `GetNoise`.
-   - **What differs:** the float coordinate rounding, times the field's slope. The tests check
-     `|gpu - facade| <= |reference - facade| + bound` for every element.
-   - **Measured maximum `|gpu - facade|`:**
-
-     | Field | \|x\| <= 1e3 | \|x\| <= 1e4 |
-     |---|---|---|
-     | OpenSimplex2 | 0.0114 | 0.00357 |
-     | OpenSimplex2S | 1.1e-4 | 1.4e-3 |
-     | Cellular | 3.9e-5 | 4.5e-4 |
-     | Perlin | 2.7e-5 | 3.2e-4 |
-     | ValueCubic | 1.2e-5 | 2.5e-4 |
-     | Value | 2.4e-5 | 3.2e-4 |
-
-     The settings are f = 0.0231 with 5 octaves, lacunarity 1.87, gain 0.6, weighted strength 0.35 and ping-pong
-     strength 2.5, over None, FBm, Ridged and PingPong, on 100² and 22³ grids. Most points fall within
-     fastnoiselitenouveau's documented 5.2e-5 (1e3) and 4.2e-4 (1e4).
-   - **The OpenSimplex2 outliers:** they are single points on a **discontinuity of the facade's own 3D OpenSimplex2
-     field**. On the CPU, octave 0 jumps by 0.003 between facade samples 1e-7 apart, and PingPong amplifies the
-     jump. The float and double pipelines land on opposite sides of it.
-   - **Cellular `CellValue`** is discontinuous at cell borders in the same way.
-   - **Large worlds.** The FP32 path loses resolution as `|coordinate * frequency|` grows. For double-coordinate 2D and 3D sampling use [large-world terrain grids](#large-world-terrain-grids).
-
-### Measured
-
-The M4 Max measurements below use DynamisGPU 1.15.0 with native Metal. Each speedup compares against the fastest
-of scalar, SIMD and all-core CPU fills at the same grid size. [GPU noise benchmarks](benchmarks-noise.md)
-
-- On the largest grids, OpenSimplex2, Perlin, Value and one-octave FBm reach 29 to 40 Gsamples/s of GPU kernel
-  throughput. Eight-octave FBm reaches 7.4 Gsamples/s in 2D and 3.5 in 3D.
-- Across the 15 largest-grid cases, kernel speedups range from 5.7× to 58.7×. Including read-back into a
-  Java `float[]`, speedups range from 1.4× to 30.2×.
-- Metal first beats the CPU including read-back at 1024² for 2D OpenSimplex2 and Perlin, 2048² for Value,
-  128² for Cellular and four-octave FBm, and 64² for eight-octave FBm.
+- **Flash attention:** fused attention that keeps the scores on chip, with memory linear in the sequence, and skips
+  masked blocks.
+- **GEMM:** a Vulkan cooperative-matrix path, once there is hardware to test it on; a faster FP32 matrix kernel.
+- **Other primitives:** layer and RMS norms (1.10).
+- **Quantized weights:** a quantized form of the matrix kernel for prefill.
 
 ## Kit primitives: `Elementwise`, `Reduce`, `Scan`, `NanCheck` (1.7.0)
 

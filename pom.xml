@@ -14,35 +14,31 @@
 
   <groupId>org.dynamisengine</groupId>
   <artifactId>dynamisgpu-parent</artifactId>
-  <version>2.1.0</version>
+  <version>1.9.1</version>
   <packaging>pom</packaging>
   <name>DynamisGPU Parent</name>
   <description>Headless Metal and Vulkan compute and GPU resource services for Dynamis Engine.</description>
-  <url>https://github.com/ljramones/DynamisGPU</url>
+  <url>https://github.com/ljramones/DynamicGPU</url>
   <scm>
-    <connection>scm:git:https://github.com/ljramones/DynamisGPU.git</connection>
-    <developerConnection>scm:git:ssh://git@github.com/ljramones/DynamisGPU.git</developerConnection>
-    <url>https://github.com/ljramones/DynamisGPU</url>
-    <tag>HEAD</tag>
+    <connection>scm:git:https://github.com/ljramones/DynamicGPU.git</connection>
+    <developerConnection>scm:git:ssh://git@github.com/ljramones/DynamicGPU.git</developerConnection>
+    <url>https://github.com/ljramones/DynamicGPU</url>
+    <tag>v1.9.1</tag>
   </scm>
 
   <modules>
     <module>dynamis-gpu-api</module>
     <module>dynamis-gpu-shaders</module>
     <module>dynamis-gpu-vectrix</module>
-    <module>dynamis-gpu-kernels</module>
-    <module>dynamis-gpu-texture</module>
-    <module>dynamis-gpu-noise</module>
+    <module>dynamis-gpu-primitives</module>
     <module>dynamis-gpu-vulkan</module>
     <module>dynamis-gpu-metal</module>
     <module>dynamis-gpu-test</module>
-    <module>dynamis-gpu-meshforge</module>
     <module>dynamis-gpu-bench</module>
   </modules>
 
   <properties>
     <java.version>25</java.version>
-    <project.build.outputTimestamp>2026-12-08T00:00:00Z</project.build.outputTimestamp>
     <maven.compiler.release>${java.version}</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <lwjgl.version>3.4.1</lwjgl.version>
@@ -51,12 +47,6 @@
     <jmh.version>1.37</jmh.version>
     <compute.metal.required>false</compute.metal.required>
     <compute.vulkan.required>false</compute.vulkan.required>
-    <!-- The Vectrix adapter uses the released core and render modules. -->
-    <vectrix.version>5.0.0</vectrix.version>
-    <dynamistexture.version>0.2.1</dynamistexture.version>
-    <meshforge.version>2.0.0-alpha.2</meshforge.version>
-    <!-- FastNoiseLite Nouveau (GitHub, not Maven Central): dynamis-gpu-noise runs its Slang port on the GPU -->
-    <fastnoiselitenouveau.version>1.3.0</fastnoiselitenouveau.version>
   </properties>
 
   <dependencyManagement>
@@ -87,28 +77,8 @@
       </dependency>
       <dependency>
         <groupId>org.dynamisengine</groupId>
-        <artifactId>dynamis-gpu-kernels</artifactId>
+        <artifactId>dynamis-gpu-primitives</artifactId>
         <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>org.dynamisengine</groupId>
-        <artifactId>dynamis-gpu-noise</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>com.cognitivedynamics</groupId>
-        <artifactId>fastnoiselitenouveau</artifactId>
-        <version>${fastnoiselitenouveau.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>org.dynamisengine</groupId>
-        <artifactId>vectrix-core</artifactId>
-        <version>${vectrix.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>org.dynamisengine</groupId>
-        <artifactId>vectrix-render</artifactId>
-        <version>${vectrix.version}</version>
       </dependency>
       <dependency>
         <groupId>org.dynamisengine</groupId>
@@ -123,11 +93,6 @@
       <dependency>
         <groupId>org.dynamisengine</groupId>
         <artifactId>dynamis-gpu-metal</artifactId>
-        <version>${project.version}</version>
-      </dependency>
-      <dependency>
-        <groupId>org.dynamisengine</groupId>
-        <artifactId>dynamis-gpu-meshforge</artifactId>
         <version>${project.version}</version>
       </dependency>
       <!-- JUnit -->

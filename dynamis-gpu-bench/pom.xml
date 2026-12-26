@@ -7,7 +7,7 @@
   <parent>
     <groupId>org.dynamisengine</groupId>
     <artifactId>dynamisgpu-parent</artifactId>
-    <version>2.1.0</version>
+    <version>1.9.1</version>
   </parent>
   <artifactId>dynamis-gpu-bench</artifactId>
   <name>DynamisGPU Benchmarks</name>
@@ -16,16 +16,6 @@
     <maven.deploy.skip>true</maven.deploy.skip>
   </properties>
   <dependencies>
-    <dependency>
-      <groupId>org.dynamisengine</groupId>
-      <artifactId>meshforge-loader</artifactId>
-      <version>${meshforge.version}</version>
-    </dependency>
-    <dependency>
-      <groupId>org.dynamisengine</groupId>
-      <artifactId>meshforge-mgi</artifactId>
-      <version>${meshforge.version}</version>
-    </dependency>
     <dependency><groupId>org.dynamisengine</groupId><artifactId>dynamis-gpu-metal</artifactId></dependency>
     <dependency>
       <groupId>org.dynamisengine</groupId>
@@ -37,7 +27,8 @@
     </dependency>
     <dependency>
       <groupId>org.dynamisengine</groupId>
-      <artifactId>dynamis-gpu-meshforge</artifactId>
+      <artifactId>meshforge-dynamisgpu</artifactId>
+      <version>1.1.0</version>
     </dependency>
     <dependency>
       <groupId>org.openjdk.jmh</groupId>

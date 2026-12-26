@@ -343,7 +343,7 @@ backend.
 
 ### 1.9: Quantized weights and packing
 
-**Status: complete, released as 1.9.0; extended in 1.9.1 (released).** Done:
+**Status: complete, released as 1.9.0; extended in 1.9.1.** Done:
 - **Formats** (`QuantizedMatrix`): Q8, Q4 and Q4M (the meanings of Q8_0, Q4_0 and Q4_1), blocks of 32 and 64, FP16
   parameters, with the CPU encoder and decoder.
 - **Quantize and dequantize kernels** (`Quantize`): bit for bit the CPU's on every device. Scales come from one
@@ -359,8 +359,7 @@ backend.
 Differences from the plan:
 - **The CPU formats live in DynamisGPU** (`QuantizedMatrix`), not Vectrix `nn.Formats`. The primitives do not depend
   on Vectrix, and putting them there would have needed a Vectrix release first. Vectrix can adopt them in the
-  Vectrix flow; its int8 format (FP32 scales) is a different format. (It did: since 1.13.0 the math is Vectrix
-  4.0's `nn.BlockQuant`, and `QuantizedMatrix` keeps the GPU layout.)
+  Vectrix flow; its int8 format (FP32 scales) is a different format.
 - **No FP16 tile packing:** the matrix kernel reads row-major `W^T` at full rate (12.7 TFLOP/s), so a tiled layout
   has nothing to gain.
 
@@ -395,19 +394,6 @@ The plan as agreed:
 
 ### 1.10: Inference kernels
 
-**Status: complete, released as 1.10.0 and 1.10.1.** Done:
-- **`Norms`:** RMSNorm and LayerNorm, with the fused residual add (h exact, in place or not).
-- **`Rope`:** both layouts and partial rotary dimensions, from a host table in double. It is bit for bit everywhere.
-- **Activations:** `Elementwise` `SILU`, `GELU` and `SWIGLU`; the residual add is `ADD`.
-- **`Embedding`:** a gather from FP32, FP16 and quantized tables, by GPU-resident tokens.
-- **`Sampler`:** greedy, temperature, top-k and top-p, seeded. The token stays on the GPU and feeds the embedding
-  gather. Greedy is exact, and draws matched the CPU reference on every backend.
-- **`Reduce.logSumExp`.**
-- **1.10.1:** sampling and log-sum-exp spread a row across groups. At a vocabulary of 128256 on an M4 Max, top-k 40
-  with top-p dropped from 526 to 76 us, temperature-only sampling from 51 to 17 us, and log-sum-exp from 124 to 10 us.
-
-The plan as agreed:
-
 - **Norms:** RMSNorm and LayerNorm, optionally fused with the residual add.
 - **RoPE:** rotary position embedding, with the common rotation layouts.
 - **Elementwise activations:** SiLU, GELU and SwiGLU as standalone operations, plus residual add.
@@ -425,32 +411,6 @@ The plan as agreed:
     throughput versions here are bounded, tested against double references, and may be faster.
 
 ### 1.11: Attention at scale
-
-**Status: complete, released as 1.11.0.** Done:
-- **Flash attention** behind `AttentionF16` (a fused `encode`, no scratch), with linear memory and causal block
-  skipping:
-  - a portable Slang kernel for head dimensions up to 256;
-  - the Metal matrix path for 64 and 128, 1.6 times the composition's speed at sequence 2048 (5.13 against
-    8.40 ms);
-  - grouped-query attention and longer caches.
-- **Decode attention:** a kernel for few rows per KV head, with keys split across groups and combined (326 us at
-  32768 keys), and on Metal a one-dispatch kernel for short contexts (9.7 us at 512 keys).
-- **A review before release** (`docs/optimization-results-1.11.md`) found the host recording cost, the short and
-  subgroup decode kernels, the Vulkan prefill layout and the sampler's prefilter.
-- **Paged KV cache:** `PagedKvCache`, with:
-  - page pools per layer, an append kernel (`write`) and attention through page tables;
-  - reference-counted sharing (`fork`) with copy on write, and `truncate`;
-  - host-side facts: free, pinned, evictable and shared pages, and tokens and pages per sequence.
-- **The oracle:** the double-precision check of `AttentionConformance`, with the fused bound.
-
-- **1.11.1:** batched decode across sequences of different lengths, in one dispatch through their page tables
-  (`AttentionF16.encodeBatch`), as continuous batching needs. 32 sequences of 1024 keys take 414 us of GPU time
-  against 1,251 for one encode each.
-
-Not done:
-- **Batched prefill across sequences:** batched decode takes at most 8 rows per KV head.
-
-The plan as agreed:
 
 - **Flash attention:**
   - fused `softmax(Q K^T) V` that keeps scores on chip;
@@ -473,30 +433,6 @@ The plan as agreed:
 
 ### 1.12: Training kernels
 
-**Status: complete, released as 1.12.0.** Done:
-- **Backward passes:**
-  - the activations (`Elementwise` `RELU_BACKWARD`, `SILU_BACKWARD`, `GELU_BACKWARD`; SwiGLU's compose from them);
-  - `Softmax.backward`;
-  - `Norms.backward` (dv, with the residual stream's gradient accumulated, and the weight and bias gradients);
-  - attention (`AttentionF16.backward`, after a training forward pass that writes each row's log-sum-exp).
-- **`CrossEntropy`:** the loss and its gradient, multi-group at a vocabulary of 128256.
-- **`Optimizer`:** AdamW and SGD, bit for bit their Java references on all three backends.
-- **Transposed-A GEMM:** in `GemmF16` since 1.8.0 (`Shape.ofTransposedA`).
-- **Gradient checks:** each backward reference against finite differences of its forward (`GradientReferenceTest`).
-
-Changed from the plan:
-- **Gradient accumulation is in fixed orders, not float atomics:** per-block partials added in order, and a separate
-  dQ kernel in the attention backward. Gradients therefore do not depend on scheduling. Atomics would save the dQ
-  kernel's recompute, about half of the attention backward's time.
-
-- **1.12.1:** the attention backward on Apple GPU matrix hardware. At sequence 2048 it takes 37.8 ms, against 51.5,
-  with every sum still in a fixed order.
-
-Not done:
-- **A faster attention backward:** the matrix path still runs at about 7 times the forward pass's time.
-
-The plan as agreed:
-
 - **Backward passes:** softmax, the norms, attention, and the activations.
 - **Transposed-A GEMM** (from 1.8), and gradient accumulation with float atomics (`ATOMIC_FLOAT32_ADD`).
 - **Optimizers:** AdamW and SGD as throughput kernels. The exact twins stay in vectrix-gpu.
@@ -508,64 +444,21 @@ The plan as agreed:
 
 ## Flowing into Vectrix
 
-**Status: complete with Vectrix 4.0.0 and DynamisGPU 1.13.0.**
-- **vectrix-gpu moves onto the kit** (after 1.7): done in Vectrix 4.0.
-  - **Replaced:** its kernel loading and parameter checks run on `KernelLibrary`, `ParameterLayout`, `Grid` and
-    `Checks`.
-  - **Kept:** its exact twins and their CPU models stay in vectrix-gpu.
-- **vectrix-gpu uses the runtime** (after 1.5 and 1.6): done in Vectrix 4.0.
-  - **Recorded replay:** a recorded multi-dispatch sequence replays bit-identically.
-  - **Timing:** its dispatches are labelled `vectrix.<kernel>` for per-dispatch timing.
-  - **Not adopted: pooled buffers.** vectrix-gpu writes into buffers its callers pass in, and `MemoryPool` is a
-    backend detail (`compute.spi`).
-- **Vectrix's 4.0 cleanup:** done.
-  - **Removed:** the deprecated GPU layout classes.
-  - **Split:** the jar is now `vectrix-core`, `-render`, `-signal` and `-ml`, with `vectrix` depending on all four.
-- **CPU references:** done.
-  - **Where the math lives:** the block quantization formats and their CPU encode and decode are Vectrix's
-    `nn.BlockQuant` (Vectrix 4.0), not `nn.Formats`, whose int8 is a different format.
-  - **What DynamisGPU keeps:** `QuantizedMatrix` delegates to `BlockQuant` from 1.13.0 and keeps only the GPU layout.
-  - **Tests:** the GPU quantizer and kernels are still tested against `QuantizedMatrix`, so against `BlockQuant`.
-- **Dependencies (1.13.0):**
-  - **`dynamis-gpu-vectrix`:** depends on `vectrix-render`, which brings `vectrix-core`.
-  - **`dynamis-gpu-primitives`:** depends on `vectrix-ml`.
-
-## 1.14: NNJava's tensor programs
-
-**Released in 1.14.0 and 1.14.1.** NNJava's design review (its `docs/numerical-coverage.md`, 2026-11-25) mapped
-every NNJava operation onto Vectrix, vectrix-gpu and these primitives, and filed what a GPU training step was missing
-as requests G-T1 to G-T9. Done:
-- **G-T1, tensor programs:** `Logic` (comparisons into uint32 masks, AND/OR/XOR/NOT, FP32 classification, int32
-  arithmetic, select) and `Cast` (FP32, FP16, BF16, INT32, BOOL). Integer arithmetic on the bits: bit for bit
-  everywhere.
-- **G-T2, reductions along any axis:** `Reduce.axis` and `argmaxAxis` (the axis moved last in the view), `MEAN`, and
-  `maxBackward` routing to the first largest (or first NaN).
-- **G-T3, gradient clipping:** `GradientClip.squaredNorm` (fixed order over a list of tensors, bit for bit) and `clip`
-  (in place, the norm read on the GPU).
-- **G-T4, gather and scatter-add:** `Gather.gather` along any dimension and `Gather.scatterAdd`, its gradient, with
-  repeated indices summed in increasing position: integer-atomic counts, then one group per output row walking the
-  indices in order. Bit for bit everywhere.
-- **G-T5, sigmoid and tanh:** with backward passes from the forward input, free of cancellation.
-- **G-T6, RoPE backward:** `Rope.encodeBackward`, the inverse rotation, bit for bit.
-- **G-T7, valid lengths:** 1.14.0 added grouped valid lengths to softmax. 1.14.1 adds them to fused
-  flash, decode and training backward, including paged and batched paged inference. Fully masked rows have
-  zero output and zero gradient contributions. [Adapter example and mask layout](primitives.md#valid-key-lengths-1141)
-
-Not done, and why:
-- **GELU's erf form** (optional in G-T5).
-- **G-T8, convolution and pooling,** and **G-T9, mixed-precision training support:** later, as NNJava's roadmap
-  orders them (P2).
-
-Changed from the requests:
-- **Activation gradients from the input,** like the 1.12 ones, where NNJava's CPU (through Vectrix) uses the output.
-  The input form avoids `1 - y` cancelling; NNJava's adapter saves the input.
-- **BOOL is a uint32 word** on the GPU (NNJava's CPU tensors use a byte).
+These follow as the layers land.
+- **vectrix-gpu moves onto the kit** (after 1.7): its `Kernels`, `Rows` and `EngineBuffers` plumbing is replaced by
+  DynamisGPU's. Its 58 exact twins and their CPU models stay in vectrix-gpu.
+- **vectrix-gpu uses the runtime** (after 1.5 and 1.6): pooled buffers, recorded replay for its multi-dispatch
+  operations, and per-dispatch timing in its benchmarks.
+- **Vectrix's 4.0 cleanup:** the deprecated GPU layout classes are removed, and the jar is split into
+  `vectrix-core`, `-render`, `-signal` and `-ml`.
+- **CPU references:**
+  - Quantization formats and their CPU encode and decode belong in Vectrix (`nn.Formats` already holds int8).
+  - DynamisGPU's quantize kernels are tested against them, the same way `GemmF16.reference` works today.
 
 ## After this
 
 - **NNJava:** planned on top of the finished stack: tensors, autograd and models, choosing exact (vectrix-gpu) or
-  throughput (primitives) kernels per operation. Its design review is done (2026-11-25), and 1.14 fills its throughput
-  requests through grouped valid lengths. Convolution/pooling and mixed-precision training remain on the roadmap.
+  throughput (primitives) kernels per operation.
 - **Graphics:**
   - images and samplers;
   - API consolidation (retiring the Vulkan-shaped `api.buffer` and `api.gpu`);
@@ -586,8 +479,6 @@ An independent review of this roadmap raised seven points, all adopted.
 | Resource limits | 1.7 |
 | Accumulation policy as contract | 1.7 (`AccuracyContract`), 1.8 (per form) |
 | Coexistence with game compute | 1.6 (indirect dispatch, native handles, external command buffers, shared fences) |
-
-The DynamisTexture connector implements GPU-1 BC7 decoding and GPU-2 integer mip generation and quantization. [API and conformance](texture.md)
 
 ## Rules that hold throughout
 

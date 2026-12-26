@@ -7,17 +7,11 @@
   <parent>
     <groupId>org.dynamisengine</groupId>
     <artifactId>dynamisgpu-parent</artifactId>
-    <version>2.1.0</version>
+    <version>1.9.1</version>
   </parent>
   <artifactId>dynamis-gpu-vulkan</artifactId>
   <name>DynamisGPU Vulkan</name>
   <dependencies>
-    <!-- Only meshlet geometry APIs need Vectrix at runtime. -->
-    <dependency>
-      <groupId>org.dynamisengine</groupId>
-      <artifactId>vectrix-core</artifactId>
-      <optional>true</optional>
-    </dependency>
     <dependency>
       <groupId>org.dynamisengine</groupId>
       <artifactId>dynamis-gpu-api</artifactId>
